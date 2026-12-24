@@ -1,17 +1,30 @@
+import { isAborted } from "../../domain/analysisErrorCore.js";
 import type {
   BrowserNetworkBody,
+  BrowserNetworkHeaders,
   BrowserNetworkContentSelection,
 } from "../../domain/browserNetworkEvidence.js";
-import type { BrowserScenarioEvent } from "../../domain/browserScenarioCaptureValues.js";
+import type { BrowserScenarioCaptureLimits } from "../../domain/browserScenarioCaptureLimits.js";
+import type {
+  BrowserScenarioEventAdmission,
+  BrowserScenarioEventBudgetReason,
+  BrowserScenarioEvent,
+} from "../../domain/browserScenarioCaptureValues.js";
 import type { BrowserScenarioSecrets } from "../BrowserScenarioSecrets.js";
+import { PLAYWRIGHT_NETWORK_READ_TIMEOUT_MS } from "../PlaywrightExecutionBoundary.js";
+import {
+  readBoundedResponseBody,
+  MAX_SAVED_RESPONSE_BYTES,
+} from "../BrowserScenarioResponseValues.js";
 import {
   captureNetworkBody,
+  type NetworkBodyRedaction,
   captureNetworkHeaders,
+  type NetworkBodyCapture,
   type NetworkHeadersSource,
   type NetworkReadOptions,
 } from "./PlaywrightNetworkContent.js";
 
-/** Request object identity is the association key, never URL or receipt adjacency. */
 export interface ScenarioNetworkRequest extends NetworkHeadersSource {
   method(): string;
   url(): string;
@@ -19,9 +32,30 @@ export interface ScenarioNetworkRequest extends NetworkHeadersSource {
   postDataBuffer(): Buffer | null;
   redirectedFrom(): ScenarioNetworkRequest | null;
   failure(): { errorText: string } | null;
+  timing?(): { readonly startTime: number; readonly responseEnd: number };
+  sizes?(): Promise<{ readonly responseBodySize: number }>;
 }
 
-/** A response's body becomes eligible for reading only after requestfinished. */
+const browserTiming = (
+  request: ScenarioNetworkRequest,
+): { readonly started_at?: string; readonly elapsed_ms?: number } => {
+  const timing = request.timing?.();
+  if (timing === undefined) return {};
+  const { startTime, responseEnd } = timing;
+  const start =
+    Number.isFinite(startTime) && startTime > 0
+      ? new Date(startTime)
+      : undefined;
+  return {
+    ...(start !== undefined && start.getUTCFullYear() <= 9999
+      ? { started_at: start.toISOString() }
+      : {}),
+    ...(Number.isFinite(responseEnd) && responseEnd >= 0
+      ? { elapsed_ms: responseEnd }
+      : {}),
+  };
+};
+
 export interface ScenarioNetworkResponse extends NetworkHeadersSource {
   request(): ScenarioNetworkRequest;
   url(): string;
@@ -56,75 +90,143 @@ interface Transaction {
   requestObserved: boolean;
 }
 
-interface NetworkCaptureOptions {
-  readonly selection: BrowserNetworkContentSelection;
-  readonly secrets: BrowserScenarioSecrets;
-  readonly emit: (event: UnindexedNetworkEvent) => number;
-  /** Check aggregate event capacity before redacting producer-owned metadata. */
-  readonly admitText?: (values: Iterable<string>) => boolean;
-  readonly signal?: AbortSignal;
-  /** Production uses 5s; a fixture can supply its own bounded-read clock. */
-  readonly readTimeoutMs?: number;
+interface QueuedContentRead {
+  readonly run: () => Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (cause: unknown) => void;
 }
 
-/** Captures correlated network phases and drains selected content before browser cleanup. */
+interface NetworkCaptureOptions {
+  readonly selection: BrowserNetworkContentSelection;
+  readonly limits: BrowserScenarioCaptureLimits;
+  readonly secrets: BrowserScenarioSecrets;
+  readonly emit: (
+    event: UnindexedNetworkEvent,
+    bodyRedaction?: NetworkBodyRedaction,
+  ) => BrowserScenarioEventAdmission;
+  readonly admitText: (
+    kind: UnindexedNetworkEvent["kind"],
+    values: Iterable<string>,
+  ) => BrowserScenarioEventAdmission;
+  readonly admitContentBody: (input: {
+    readonly transactionId: string;
+    readonly sourceEventSequence: number;
+    readonly phase: "request" | "response";
+    readonly headers: BrowserNetworkHeaders;
+    readonly observedBytes: number;
+    readonly allocationBytes: number;
+    readonly mediaType: string | undefined;
+  }) => BrowserScenarioEventAdmission;
+  readonly omitNetwork: (
+    transactionId: string,
+    kind: UnindexedNetworkEvent["kind"],
+    reason: BrowserScenarioEventBudgetReason,
+  ) => void;
+  readonly omitEvent: (
+    kind: UnindexedNetworkEvent["kind"],
+    reason: BrowserScenarioEventBudgetReason,
+  ) => void;
+  readonly signal?: AbortSignal;
+}
+
 export class PlaywrightScenarioNetwork {
   private readonly transactions = new Map<
     ScenarioNetworkRequest,
     Transaction
   >();
+  private readonly omittedRequests = new WeakSet<ScenarioNetworkRequest>();
+  private readonly omittedPhases = new WeakMap<
+    ScenarioNetworkRequest,
+    Set<string>
+  >();
+  private totalTransactions = 0;
+  private omittedTransactionCount = 0;
+  private firstOmittedTransaction = 0;
+  private lastOmittedTransaction = 0;
   private readonly pending: Promise<void>[] = [];
+  private readonly queuedReads: QueuedContentRead[] = [];
+  private queuedReadsHead = 0;
   private readonly gaps = new Set<string>();
   private accepting = true;
   private activeReads = 0;
   private readonly readOptions: NetworkReadOptions;
+  private readonly limits: BrowserScenarioCaptureLimits;
 
   constructor(private readonly options: NetworkCaptureOptions) {
+    this.limits = options.limits;
     this.readOptions = {
-      timeoutMs: options.readTimeoutMs ?? 5_000,
+      timeoutMs: PLAYWRIGHT_NETWORK_READ_TIMEOUT_MS,
+      maxBodyBytes: this.limits.max_network_body_bytes,
+      maxBodyAllocationBytes: this.limits.max_network_body_allocation_bytes,
+      maxHeaderAllocationBytes: this.limits.max_network_header_allocation_bytes,
+      maxMetadataAllocationBytes:
+        this.limits.max_network_metadata_allocation_bytes,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     };
   }
 
-  /** Observe a request start, retaining the producer's redirect relationship when known. */
   request(request: ScenarioNetworkRequest): void {
     if (!this.accepting) return;
     const transaction = this.transaction(request);
-    if (transaction === undefined || transaction.requestObserved) return;
-    if (!this.admitMetadata(request)) return;
+    if (transaction === undefined) {
+      this.omitOmittedTransactionPhase(request, "request");
+      if (
+        this.options.selection.request_body ||
+        this.options.selection.header_values
+      )
+        this.omitOmittedTransactionContent(request, "request");
+      return;
+    }
+    if (transaction.requestObserved) return;
+    const observedAt = new Date().toISOString();
+    if (
+      !this.admitMetadata(transaction, "request", request, undefined, [
+        observedAt,
+      ])
+    )
+      return;
     transaction.requestObserved = true;
-    const sequence = this.options.emit({
+    const admission = this.options.emit({
       ...this.metadata(request, transaction),
       kind: "request",
       status: null,
       failure: null,
+      observed_at: observedAt,
     });
-    if (sequence === 0) return;
+    if (admission.status === "omitted") {
+      this.options.omitNetwork(transaction.id, "request", admission.reason);
+      return;
+    }
+    const sequence = admission.sequence;
     if (
       this.options.selection.request_body ||
       this.options.selection.header_values
     )
-      this.collect(transaction, sequence, "request", request, () =>
-        this.options.selection.request_body
-          ? captureNetworkBody(
-              async () => request.postDataBuffer(),
-              "request",
-              request,
-              this.options.secrets,
-              this.readOptions,
-            )
-          : Promise.resolve({ state: "not_requested" }),
-      );
+      this.collect({
+        transaction,
+        sequence,
+        phase: "request",
+        source: request,
+      });
   }
 
-  /** Observe response metadata without starting a potentially unfinished body read. */
   response(response: ScenarioNetworkResponse): void {
     if (!this.accepting) return;
     const request = response.request();
     const transaction = this.transaction(request);
+    if (transaction === undefined) {
+      this.omitOmittedTransactionPhase(request, "response");
+      if (
+        this.options.selection.response_body ||
+        this.options.selection.header_values
+      )
+        this.omitOmittedTransactionContent(request, "response");
+      return;
+    }
     if (
-      transaction === undefined ||
       !this.admitMetadata(
+        transaction,
+        "response",
         request,
         undefined,
         [],
@@ -132,7 +234,7 @@ export class PlaywrightScenarioNetwork {
       )
     )
       return;
-    const sequence = this.options.emit({
+    const admission = this.options.emit({
       ...this.metadata(request, transaction),
       kind: "response",
       url: this.options.secrets.sanitizeUrl(response.url()),
@@ -140,45 +242,83 @@ export class PlaywrightScenarioNetwork {
       header_names: this.headerNames(response),
       failure: null,
     });
-    if (sequence === 0) return;
+    if (admission.status === "omitted") {
+      this.options.omitNetwork(transaction.id, "response", admission.reason);
+      return;
+    }
+    const sequence = admission.sequence;
     transaction.response = { source: response, sequence };
   }
 
-  /** Record completion and read selected content through the response API. */
   finished(request: ScenarioNetworkRequest): void {
     if (!this.accepting) return;
     const transaction = this.transaction(request);
-    if (transaction === undefined || !this.admitMetadata(request)) return;
+    if (transaction === undefined) {
+      this.omitOmittedTransactionPhase(request, "request-finished");
+      return;
+    }
     transaction.terminal = "finished";
-    const sequence = this.options.emit({
+    const timing = browserTiming(request);
+    if (
+      !this.admitMetadata(
+        transaction,
+        "request-finished",
+        request,
+        undefined,
+        timing.started_at === undefined ? [] : [timing.started_at],
+      )
+    )
+      return;
+    const admission = this.options.emit({
       ...this.metadata(request, transaction),
       kind: "request-finished",
       status: null,
       failure: null,
+      ...timing,
     });
-    if (sequence === 0) {
+    if (admission.status === "omitted") {
+      this.options.omitNetwork(
+        transaction.id,
+        "request-finished",
+        admission.reason,
+      );
       transaction.responseScheduled = true;
       return;
     }
     this.responseContent(transaction);
   }
 
-  /** Preserve request failure separately from missing or unreadable response content. */
   failed(request: ScenarioNetworkRequest): void {
     if (!this.accepting) return;
     const transaction = this.transaction(request);
-    if (transaction === undefined) return;
+    if (transaction === undefined) {
+      this.omitOmittedTransactionPhase(request, "request-failed");
+      return;
+    }
     transaction.terminal = "failed";
     const failure = request.failure()?.errorText || "Unknown request failure";
-    if (!this.admitMetadata(request, undefined, [failure])) return;
+    const timing = browserTiming(request);
+    if (
+      !this.admitMetadata(transaction, "request-failed", request, undefined, [
+        failure,
+        ...(timing.started_at === undefined ? [] : [timing.started_at]),
+      ])
+    )
+      return;
     const message = this.options.secrets.redact(failure);
-    const sequence = this.options.emit({
+    const admission = this.options.emit({
       ...this.metadata(request, transaction),
       kind: "request-failed",
       status: null,
       failure: message,
+      ...timing,
     });
-    if (sequence === 0) {
+    if (admission.status === "omitted") {
+      this.options.omitNetwork(
+        transaction.id,
+        "request-failed",
+        admission.reason,
+      );
       transaction.responseScheduled = true;
       return;
     }
@@ -189,50 +329,91 @@ export class PlaywrightScenarioNetwork {
     });
   }
 
-  /** Stop observing, mark unfinished transactions, and settle bounded content reads. */
   async finish(): Promise<void> {
     if (!this.accepting) {
-      await Promise.all(this.pending);
+      await this.settlePendingReads();
       return;
     }
     this.accepting = false;
     for (const [request, transaction] of this.transactions) {
       if (transaction.terminal === undefined) {
-        if (!this.admitMetadata(request)) continue;
+        if (!this.admitMetadata(transaction, "request-unfinished", request))
+          continue;
         this.gaps.add(
           "Some network requests had not completed when capture ended; later activity is unknown.",
         );
-        const sequence = this.options.emit({
+        const admission = this.options.emit({
           ...this.metadata(request, transaction),
           kind: "request-unfinished",
           status: null,
           failure: null,
-          reason:
-            this.options.signal?.aborted === true
-              ? "cancelled"
-              : "capture-ended",
+          reason: isAborted(this.options.signal)
+            ? "cancelled"
+            : "capture-ended",
         });
-        if (sequence === 0) {
+        if (admission.status === "omitted") {
+          this.options.omitNetwork(
+            transaction.id,
+            "request-unfinished",
+            admission.reason,
+          );
           transaction.responseScheduled = true;
           continue;
         }
         this.responseContent(transaction, {
           state: "unavailable",
-          reason:
-            this.options.signal?.aborted === true
-              ? "cancelled"
-              : "response-unfinished",
+          reason: isAborted(this.options.signal)
+            ? "cancelled"
+            : "response-unfinished",
           message:
             "The response had not finished at the capture cutoff; no body read or refetch was attempted.",
         });
       }
     }
-    await Promise.all(this.pending);
+    await this.settlePendingReads();
   }
 
-  /** Missing selected content contributes to aggregate completeness. */
+  private async settlePendingReads(): Promise<void> {
+    const results = await Promise.allSettled(this.pending);
+    const failed = results.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failed !== undefined) throw failed.reason;
+  }
+
   limitations(): readonly string[] {
     return [...this.gaps];
+  }
+
+  sourcePrivacy(): ReadonlyMap<string, boolean> {
+    return new Map(
+      [...this.transactions].flatMap(([request, transaction]) =>
+        this.options.secrets.hasResponseProtection(request)
+          ? [
+              [
+                transaction.id,
+                this.options.secrets.responseSecretsReady(request),
+              ] as const,
+            ]
+          : [],
+      ),
+    );
+  }
+
+  omittedTransactionRange(): {
+    readonly first_transaction_id: string;
+    readonly last_transaction_id: string;
+    readonly count: number;
+    readonly reason: "max-network-transactions";
+  } | null {
+    return this.omittedTransactionCount === 0
+      ? null
+      : {
+          first_transaction_id: `request-${String(this.firstOmittedTransaction)}`,
+          last_transaction_id: `request-${String(this.lastOmittedTransaction)}`,
+          count: this.omittedTransactionCount,
+          reason: "max-network-transactions",
+        };
   }
 
   private transaction(
@@ -240,9 +421,17 @@ export class PlaywrightScenarioNetwork {
   ): Transaction | undefined {
     const known = this.transactions.get(request);
     if (known !== undefined) return known;
-    if (this.transactions.size >= 1024) {
+    if (this.omittedRequests.has(request)) return undefined;
+    this.totalTransactions += 1;
+    const id = `request-${String(this.totalTransactions)}`;
+    if (this.transactions.size >= this.limits.max_network_transactions) {
+      this.omittedRequests.add(request);
+      if (this.omittedTransactionCount === 0)
+        this.firstOmittedTransaction = this.totalTransactions;
+      this.lastOmittedTransaction = this.totalTransactions;
+      this.omittedTransactionCount += 1;
       this.gaps.add(
-        "Network collection reached its 1024-transaction resource budget; further transactions were omitted.",
+        `Network collection reached its ${String(this.limits.max_network_transactions)}-transaction resource budget; omitted transaction IDs are listed in events.omissions.network_transaction_range.`,
       );
       return undefined;
     }
@@ -250,7 +439,7 @@ export class PlaywrightScenarioNetwork {
     const predecessorTransaction =
       predecessor === null ? undefined : this.transactions.get(predecessor);
     const transaction: Transaction = {
-      id: `request-${this.transactions.size + 1}`,
+      id,
       redirectedFrom: predecessorTransaction?.id ?? null,
       redirectedFromState:
         predecessor === null
@@ -265,27 +454,50 @@ export class PlaywrightScenarioNetwork {
     return transaction;
   }
 
-  private admitProducerStrings(values: Iterable<string>): boolean {
-    const collected: string[] = [];
-    let cost = 0;
-    for (const value of values) {
-      cost += this.options.secrets.redactionAllocationCost(value.length) + 128;
-      if (cost > 1024 * 1024) {
-        this.gaps.add(
-          "Some network metadata exceeded its allocation budget and was omitted.",
-        );
-        return false;
-      }
-      collected.push(value);
-    }
-    if (this.options.admitText?.(collected) ?? true) return true;
+  private admitProducerStrings(
+    transaction: Transaction,
+    kind: UnindexedNetworkEvent["kind"],
+    values: Iterable<string>,
+  ): boolean {
+    const admission = this.options.admitText(kind, values);
+    if (admission.status === "retained") return true;
+    this.options.omitNetwork(transaction.id, kind, admission.reason);
     this.gaps.add(
-      "Some network metadata was omitted because the aggregate browser event budget was reached; affected transactions are incomplete.",
+      `Network ${kind} metadata was omitted for ${transaction.id} because ${admission.reason} was reached; network coverage is incomplete.`,
     );
     return false;
   }
 
+  private omitOmittedTransactionPhase(
+    request: ScenarioNetworkRequest,
+    kind: UnindexedNetworkEvent["kind"],
+    phase: string = kind,
+  ): void {
+    if (!this.omittedRequests.has(request)) return;
+    let observed = this.omittedPhases.get(request);
+    if (observed === undefined) {
+      observed = new Set();
+      this.omittedPhases.set(request, observed);
+    }
+    if (observed.has(phase)) return;
+    observed.add(phase);
+    this.options.omitEvent(kind, "max-network-transactions");
+  }
+
+  private omitOmittedTransactionContent(
+    request: ScenarioNetworkRequest,
+    phase: "request" | "response",
+  ): void {
+    this.omitOmittedTransactionPhase(
+      request,
+      "network-content",
+      `network-content:${phase}`,
+    );
+  }
+
   private admitMetadata(
+    transaction: Transaction,
+    kind: UnindexedNetworkEvent["kind"],
     source: NetworkHeadersSource,
     url?: string,
     additionalStrings: readonly string[] = [],
@@ -295,6 +507,8 @@ export class PlaywrightScenarioNetwork {
     }[] = [],
   ): boolean {
     return this.admitProducerStrings(
+      transaction,
+      kind,
       this.metadataStrings(source, url, additionalStrings, additionalSources),
     );
   }
@@ -327,8 +541,6 @@ export class PlaywrightScenarioNetwork {
     for (const name in headers) {
       if (!Object.hasOwn(headers, name)) continue;
       yield name;
-      // Names are always retained in metadata. Values are retained only in
-      // selected header-value content; do not charge discarded values.
       if (this.options.selection.header_values) yield headers[name]!;
     }
     if ("method" in source) {
@@ -374,79 +586,178 @@ export class PlaywrightScenarioNetwork {
     )
       return;
     transaction.responseScheduled = true;
-    this.collect(
+    this.collect({
       transaction,
-      response.sequence,
-      "response",
-      response.source,
-      () =>
-        this.options.selection.response_body
-          ? unavailable === undefined
-            ? captureNetworkBody(
-                () => response.source.body(),
-                "response",
-                response.source,
-                this.options.secrets,
-                this.readOptions,
-              )
-            : Promise.resolve(unavailable)
-          : Promise.resolve({ state: "not_requested" }),
-    );
+      sequence: response.sequence,
+      phase: "response",
+      source: response.source,
+      ...(unavailable === undefined ? {} : { unavailable }),
+    });
   }
 
   private collect(
-    transaction: Transaction,
-    sequence: number,
-    phase: "request" | "response",
-    source: NetworkHeadersSource,
-    body: () => Promise<BrowserNetworkBody>,
+    input: {
+      readonly transaction: Transaction;
+      readonly sequence: number;
+    } & (
+      | { readonly phase: "request"; readonly source: ScenarioNetworkRequest }
+      | {
+          readonly phase: "response";
+          readonly source: ScenarioNetworkResponse;
+          readonly unavailable?: BrowserNetworkBody;
+        }
+    ),
   ): void {
-    if (this.activeReads >= 16) {
-      const message = "Network content exceeds the 16 concurrent-read budget.";
-      this.gaps.add(message);
-      this.options.emit({
-        kind: "network-content",
-        transaction_id: transaction.id,
-        source_event_sequence: sequence,
-        phase,
-        headers: this.options.selection.header_values
-          ? { state: "unavailable", message }
-          : { state: "not_requested" },
-        body: this.options.selection[
-          phase === "request" ? "request_body" : "response_body"
-        ]
-          ? { state: "unavailable", reason: "body-read-failed", message }
-          : { state: "not_requested" },
-      });
-      return;
-    }
-    this.activeReads += 1;
-    const headers = this.options.selection.header_values
-      ? captureNetworkHeaders(source, this.options.secrets, this.readOptions)
-      : Promise.resolve({ state: "not_requested" } as const);
+    const { transaction, sequence, phase, source } = input;
+    const collect = async (): Promise<void> => {
+      const includeBody =
+        phase === "request"
+          ? this.options.selection.request_body
+          : this.options.selection.response_body;
+      const includeHeaders = this.options.selection.header_values;
+      const request =
+        input.phase === "response" ? input.source.request() : undefined;
+      const protection =
+        request !== undefined &&
+        this.options.secrets.hasResponseProtection(request)
+          ? { request, retainBody: includeBody }
+          : undefined;
+      const protectedResponse = protection !== undefined;
+      const privacyOnly = protectedResponse && !includeBody && includeHeaders;
+      const readOptions = privacyOnly
+        ? { ...this.readOptions, maxBodyBytes: MAX_SAVED_RESPONSE_BYTES }
+        : this.readOptions;
+      let headers: ReturnType<typeof captureNetworkHeaders> | undefined;
+      const getHeaders = () =>
+        (headers ??= captureNetworkHeaders(
+          source,
+          includeHeaders,
+          this.options.secrets,
+          readOptions,
+        ));
+      if (!protectedResponse && includeHeaders) await getHeaders();
+      const unavailable =
+        input.phase === "response" ? input.unavailable : undefined;
+      const observedBody: NetworkBodyCapture =
+        unavailable ??
+        (includeBody || privacyOnly
+          ? await captureNetworkBody(
+              async () => {
+                if (input.phase === "request")
+                  return input.source.postDataBuffer();
+                if (!protectedResponse) return input.source.body();
+                const bounded = await readBoundedResponseBody(
+                  input.source,
+                  Math.min(readOptions.maxBodyBytes, MAX_SAVED_RESPONSE_BYTES),
+                );
+                if (!bounded.ok) throw new Error(bounded.error.message);
+                return bounded.value;
+              },
+              phase,
+              async () => (await getHeaders()).mediaType,
+              this.options.secrets,
+              readOptions,
+              async (body) =>
+                this.options.admitContentBody({
+                  transactionId: transaction.id,
+                  sourceEventSequence: sequence,
+                  phase,
+                  headers: (await getHeaders()).headers,
+                  observedBytes: body.observedBytes,
+                  allocationBytes: body.allocationBytes,
+                  mediaType: body.mediaType,
+                }),
+              protection,
+            )
+          : { state: "not_requested" });
+      if (observedBody.state === "omitted") {
+        this.options.omitNetwork(
+          transaction.id,
+          "network-content",
+          observedBody.reason,
+        );
+        return;
+      }
+      const protectedReadFailed =
+        protectedResponse &&
+        (observedBody.state === "unavailable" ||
+          observedBody.state === "not_exposed");
+      const retainedHeaders: BrowserNetworkHeaders =
+        protectedReadFailed && includeHeaders
+          ? {
+              state: "unavailable",
+              message:
+                "Response header values were withheld because marked source values could not be read safely.",
+            }
+          : includeHeaders
+            ? (await getHeaders()).headers
+            : { state: "not_requested" };
+      const retainedBody = includeBody
+        ? observedBody
+        : { state: "not_requested" as const };
+      if (
+        retainedHeaders.state === "unavailable" ||
+        (retainedBody.state === "unavailable" &&
+          retainedBody.reason !== "request-failed") ||
+        retainedBody.state === "not_exposed"
+      )
+        this.gaps.add(
+          "Some selected network content was unavailable; per-transaction content states retain the reason.",
+        );
+      const bodyRedaction =
+        retainedBody.state === "captured"
+          ? (await getHeaders()).mediaType.redaction
+          : undefined;
+      const admission = this.options.emit(
+        {
+          kind: "network-content",
+          transaction_id: transaction.id,
+          source_event_sequence: sequence,
+          phase,
+          headers: retainedHeaders,
+          body: retainedBody,
+        },
+        bodyRedaction,
+      );
+      if (admission.status === "omitted")
+        this.options.omitNetwork(
+          transaction.id,
+          "network-content",
+          admission.reason,
+        );
+    };
     this.pending.push(
-      Promise.all([headers, body()])
-        .then(([retainedHeaders, retainedBody]) => {
-          if (
-            retainedHeaders.state === "unavailable" ||
-            retainedBody.state === "unavailable" ||
-            retainedBody.state === "not_exposed"
-          )
-            this.gaps.add(
-              "Some selected network content was unavailable; per-transaction content states retain the reason.",
-            );
-          this.options.emit({
-            kind: "network-content",
-            transaction_id: transaction.id,
-            source_event_sequence: sequence,
-            phase,
-            headers: retainedHeaders,
-            body: retainedBody,
-          });
-        })
+      new Promise<void>((resolve, reject) => {
+        this.queuedReads.push({ run: collect, resolve, reject });
+        this.pumpContentReads();
+      }),
+    );
+  }
+
+  private pumpContentReads(): void {
+    while (
+      this.activeReads < 16 &&
+      this.queuedReadsHead < this.queuedReads.length
+    ) {
+      const job = this.queuedReads[this.queuedReadsHead++]!;
+      if (this.queuedReadsHead >= this.queuedReads.length) {
+        this.queuedReads.length = 0;
+        this.queuedReadsHead = 0;
+      } else if (
+        this.queuedReadsHead >= 64 &&
+        this.queuedReadsHead * 2 >= this.queuedReads.length
+      ) {
+        this.queuedReads.splice(0, this.queuedReadsHead);
+        this.queuedReadsHead = 0;
+      }
+      this.activeReads += 1;
+      void job
+        .run()
+        .then(job.resolve, job.reject)
         .finally(() => {
           this.activeReads -= 1;
-        }),
-    );
+          this.pumpContentReads();
+        });
+    }
   }
 }
