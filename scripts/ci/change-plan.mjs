@@ -137,14 +137,20 @@ const DOCS_CHECK_SCRIPTS = [
   "test:local",
   "verify:docs:routes",
 ];
+const isLiteralPath = (path) =>
+  /^[\w.-]+(?:\/[\w.-]+)*$/u.test(path) &&
+  !/(?:^|\/)\.{1,2}(?:\/|$)/u.test(path);
+
 const literalTopDirectory = (path) =>
   path.includes("..") ? undefined : /^[a-z0-9_-]+\//u.exec(path)?.[0];
 
 const matchesAny = (file, patterns) => {
+  const literal = isLiteralPath(file);
   const directory = literalTopDirectory(file);
   return patterns.some((pattern) => {
     const required = literalTopDirectory(pattern);
     if (directory && required && directory !== required) return false;
+    if (literal && isLiteralPath(pattern)) return file === pattern;
     return matchesGlob(file, pattern);
   });
 };
@@ -170,26 +176,43 @@ const selectTypedLintFiles = (files, isCheckedOut) => {
     : null;
 };
 
+const TEST_PATHSPEC_MAX_BYTES = 8 * 1024;
+
 const readChangedTests = (repository, head, files) => {
   const changedTests = files.filter((file) =>
     /^(src|tests)\/.*\.test\.ts$/u.test(file),
   );
   if (changedTests.length === 0) return new Map();
-  const present = new Set(repository.listFiles(head, []));
+  const paths = changedTests.join("\0");
+  const useLiteralPaths =
+    !paths.includes("\uFFFD") &&
+    Buffer.byteLength(paths) <= TEST_PATHSPEC_MAX_BYTES;
+  const present = new Set(
+    repository.listFiles(head, useLiteralPaths ? changedTests : []),
+  );
   return repository.readFiles(
     head,
     changedTests.filter((file) => present.has(file)),
   );
 };
 
-const testSelectionSnapshot = (repository, list) => {
+const testSelectionSnapshot = (repository) => {
   const batches = [];
+  let checkout;
   let tracked;
+  const view = () =>
+    (checkout ??= {
+      files: repository.listFiles("HEAD", []),
+      read: (paths) => repository.readFiles("HEAD", paths),
+    });
   return {
-    list,
-    has: (file) => (tracked ??= new Set(list())).has(file),
+    list() {
+      checkout ??= repository.fileSnapshot?.("HEAD");
+      return view().files;
+    },
+    has: (file) => (tracked ??= new Set(view().files)).has(file),
     read(paths) {
-      const sources = repository.readFiles("HEAD", paths);
+      const sources = view().read(paths);
       batches.push(sources);
       return sources;
     },
@@ -365,10 +388,7 @@ export function planChanges(request, repository) {
           ? "full"
           : "fast";
   const fastPullRequest = event === "pull_request" && tier === "fast";
-  let checkedOutFiles;
-  const listCheckedOutFiles = () =>
-    (checkedOutFiles ??= repository.listFiles("HEAD", []));
-  const snapshot = testSelectionSnapshot(repository, listCheckedOutFiles);
+  const snapshot = testSelectionSnapshot(repository);
   const nixChecks = [];
   const classifyFile = (file, base, head, routingOnly) => {
     for (const [owner, { paths, earlyAll, earlyInputs = [] }] of Object.entries(

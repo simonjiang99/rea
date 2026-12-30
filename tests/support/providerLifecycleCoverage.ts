@@ -162,8 +162,8 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       ),
       cleanup: covered(
         test(
-          "src/adb/AdbProvider.test.ts",
-          "retains failed snapshot cleanup with completed push Evidence until close retries",
+          "tests/boundary/providers/adb/adbInputSnapshotOwnership.test.ts",
+          "retains failed snapshot cleanup ownership and retries it on close",
         ),
         test(
           "tests/boundary/providers/adb/adbServerLifetime.test.ts",
@@ -176,8 +176,8 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       ),
       retry: covered(
         test(
-          "src/adb/AdbProvider.test.ts",
-          "retains failed snapshot cleanup with completed push Evidence until close retries",
+          "tests/boundary/providers/adb/adbInputSnapshotOwnership.test.ts",
+          "retains failed snapshot cleanup ownership and retries it on close",
         ),
       ),
     },
@@ -603,7 +603,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
         ),
         test(
           "tests/boundary/providers/GdbSessionManagerCoverage.test.ts",
-          "retains failed startup ownership when stop rejects and resolves it on retry",
+          "keeps an incompletely stopped failed startup unavailable and retriable after %s",
         ),
       ),
     },
@@ -777,7 +777,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       cleanup: covered(
         test(
           "tests/boundary/process/jadxIntegration.test.ts",
-          "retains an uncertain workspace and blocks later launches after cleanup cannot be verified",
+          "blocks only its own provider while cleanup is pending and keeps the execution failure",
         ),
       ),
       retry: covered(
@@ -974,7 +974,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
         ),
         test(
           "src/native/NativeWindowsUiHelperRuntime.test.ts",
-          "cancels an in-flight Windows UI session and preserves the caller abort reason",
+          "stops waiting on abort and preserves the caller reason when the worker %s",
         ),
       ),
       cleanup: covered(
@@ -1182,7 +1182,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
     covered(
       test(
         "tests/boundary/mcp/androidPackageSummaryMcp.test.ts",
-        "rejects unavailable retention, invalid selectors and cancellation before provider execution",
+        "rejects invalid selectors and cancellation before provider execution",
       ),
     ),
   ),
@@ -2291,8 +2291,8 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       ),
       operation: covered(
         test(
-          "tests/boundary/providers/RizinDebugSessionCoverage.part3.test.ts",
-          "correlates an injected command frame with its generated marker",
+          "tests/boundary/providers/RizinDebugSessionManagers.test.ts",
+          "uses an absolute target path and waits for Rizin's completion marker",
         ),
       ),
       cancel: covered(
@@ -2310,7 +2310,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       retry: covered(
         test(
           "tests/boundary/providers/RizinDebugSessionCoverage.part1.test.ts",
-          "retains close failures and resolves their owner after cleanup retry",
+          "retains a Rizin close owner until inherited output writers close",
         ),
       ),
     },
@@ -2342,20 +2342,20 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       ),
       cancel: covered(
         test(
-          "tests/boundary/signals/recordingProvider.test.ts",
-          "retains a completed observation when cancellation arrives at the service boundary",
+          "tests/boundary/captures/recordingProducers.test.ts",
+          "preserves complete Evidence when aborted during post-run integrity checks",
         ),
       ),
       cleanup: covered(
         test(
-          "tests/boundary/signals/recordingProvider.test.ts",
+          "tests/boundary/captures/recordingProducers.test.ts",
           "retains a completed observation and cleanup ownership for retry",
         ),
       ),
       retry: covered(
         test(
-          "tests/boundary/signals/recordingProvider.test.ts",
-          "releases a retained decoder process cleanup before the next decode completes",
+          "tests/boundary/captures/recordingProducers.test.ts",
+          "releases a retained decoder process cleanup before the next run completes",
         ),
       ),
     },
@@ -2416,20 +2416,20 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
       ),
       cancel: covered(
         test(
-          "tests/boundary/captures/captureProvider.test.ts",
-          "retains a completed observation when cancellation arrives at the service boundary",
+          "tests/boundary/captures/recordingProducers.test.ts",
+          "preserves complete Evidence when aborted during post-run integrity checks",
         ),
       ),
       cleanup: covered(
         test(
-          "tests/boundary/captures/captureProvider.test.ts",
+          "tests/boundary/captures/recordingProducers.test.ts",
           "retains a completed observation and cleanup ownership for retry",
         ),
       ),
       retry: covered(
         test(
-          "tests/boundary/captures/captureProvider.test.ts",
-          "releases a retained decoder process cleanup before the next inspection completes",
+          "tests/boundary/captures/recordingProducers.test.ts",
+          "releases a retained decoder process cleanup before the next run completes",
         ),
       ),
     },

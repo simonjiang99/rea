@@ -1,3 +1,4 @@
+import { createDeferred } from "../../tests/fixtures/deferred.js";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import {
@@ -40,6 +41,7 @@ import {
   defaultBuildComputerArchive,
   resolveBuildComputerEnvironment,
 } from "./BuildComputerEnvironment.js";
+import { interceptFileCloses } from "../../tests/support/interceptFileCloses.js";
 
 const execute = promisify(execFile);
 
@@ -244,24 +246,21 @@ it.skipIf(process.platform === "win32").each([false, true])(
     const closeFailure = new Error(
       "controlled config descriptor close failure",
     );
-    const close = OwnedFileHandle.prototype.close;
     let retained: OwnedFileHandle | undefined;
     let explained = false;
-    const closeSpy = vi
-      .spyOn(OwnedFileHandle.prototype, "close")
-      .mockImplementation(async function (this: OwnedFileHandle) {
-        const actual = await this.handle.stat();
-        if (
-          retained === undefined &&
-          actual.dev === selected.dev &&
-          actual.ino === selected.ino
-        ) {
-          retained = this;
-          if (cancelled) controller.abort(reason);
-          throw closeFailure;
-        }
-        await close.call(this);
-      });
+    const closeSpy = interceptFileCloses(async ({ owner, close }) => {
+      const actual = await owner.handle.stat();
+      if (
+        retained === undefined &&
+        actual.dev === selected.dev &&
+        actual.ino === selected.ino
+      ) {
+        retained = owner;
+        if (cancelled) controller.abort(reason);
+        throw closeFailure;
+      }
+      await close();
+    });
     try {
       const failure: unknown = await readDesktopBuildFacts({
         environment: {
@@ -870,22 +869,13 @@ it.skipIf(process.platform === "win32")(
     await program(slow, "exit 0");
     await writeFile(archive, "archive");
     const resources = new ArtifactResourceScope();
-    let releaseSlow!: () => void;
-    const slowReleased = new Promise<void>((resolve) => {
-      releaseSlow = resolve;
-    });
-    let reachSlow!: () => void;
-    const slowReached = new Promise<void>((resolve) => {
-      reachSlow = resolve;
-    });
-    let failClose!: () => void;
-    const closeFailed = new Promise<void>((resolve) => {
-      failClose = resolve;
-    });
+    const slowReleased = createDeferred<void>();
+    const slowReached = createDeferred<void>();
+    const closeFailed = createDeferred<void>();
     const close = vi
       .spyOn(OwnedFileHandle.prototype, "close")
       .mockImplementationOnce(async () => {
-        failClose();
+        closeFailed.resolve();
         throw new Error("close denied");
       });
     const recorded: Record<string, Record<string, string>> = {
@@ -911,8 +901,8 @@ it.skipIf(process.platform === "win32")(
         signal: new AbortController().signal,
         run: async (command) => {
           if (command === slow) {
-            reachSlow();
-            await slowReleased;
+            slowReached.resolve();
+            await slowReleased.promise;
           }
           const stdout = "agent-env 0.9.1431\n";
           return commandOutput(stdout);
@@ -938,14 +928,14 @@ it.skipIf(process.platform === "win32")(
         },
       );
       await awaitAcknowledgement(
-        Promise.all([slowReached, closeFailed]),
+        Promise.all([slowReached.promise, closeFailed.promise]),
         outcome,
         "slow client probe and failed runner close",
       );
       for (let turn = 0; turn < 5; turn += 1)
         await new Promise((resolve) => setImmediate(resolve));
       expect(settled).toBe(false);
-      releaseSlow();
+      slowReleased.resolve();
       const failure = await outcome;
       expect(failure).toBeInstanceOf(ProviderCleanupError);
       const cleanup = failure as ProviderCleanupError;
@@ -954,7 +944,7 @@ it.skipIf(process.platform === "win32")(
       expect(resources.cleanupResources).toHaveLength(1);
       expect(cleanup.cleanupResources).toEqual(resources.cleanupResources);
     } finally {
-      releaseSlow();
+      slowReleased.resolve();
       await outcome;
       close.mockRestore();
       await resources.retryCleanup();
