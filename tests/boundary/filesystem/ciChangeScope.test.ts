@@ -28,7 +28,7 @@ import { SELECTION_TEST_FIXTURES } from "../../../scripts/ci/scopes.mjs";
 import {
   parseTestSelection,
   SELECTION_CAP,
-} from "../../../scripts/ci/test-selection.mjs";
+} from "../../../scripts/ci/test-plan.mjs";
 import {
   executeWorkflowFixture as execFileAsync,
   sparseCheckoutFiles,
@@ -1095,6 +1095,8 @@ it("keeps platform checks without packaging for fast CI routing edits", async ()
     "scripts/ci/change-plan.d.mts",
     "scripts/ci/test-selection.mjs",
     "scripts/ci/test-selection.d.mts",
+    "scripts/ci/test-plan.mjs",
+    "scripts/ci/test-plan.d.mts",
     "scripts/ci/test-owners.mjs",
     "scripts/ci/test-references.mjs",
     "scripts/ci/darwin-gate-candidates.mjs",
@@ -2020,8 +2022,8 @@ it.for([
   [
     "src/artifacts/ArArtifactReader.ts",
     [
-      "tests/acceptance/arArchiveExtraction.test.ts",
       "tests/boundary/filesystem/arArchiveExtraction.test.ts",
+      "tests/boundary/providers/native/artifactProvider.containerRegions.test.ts",
     ],
   ],
   [
@@ -2034,8 +2036,8 @@ it.for([
   [
     "src/artifacts/tar/TarArtifactReader.ts",
     [
-      "tests/acceptance/tarArchiveCli.test.ts",
       "tests/boundary/mcp/tarArchiveMcp.test.ts",
+      "tests/boundary/providers/native/artifactProvider.containerRegions.test.ts",
     ],
   ],
   [
@@ -3509,6 +3511,9 @@ it.each([
       web_network: false,
     },
     "scripts/lib/browser-process-startup.mts",
+    "src/process/ProviderDeadline.ts",
+    "src/domain/deadline.ts",
+    "src/kernel/RetryableClose.ts",
     "scripts/lib/browser-runtime-fixture-lifecycle.mjs",
   ),
   [
@@ -4497,6 +4502,7 @@ it.each([
   "scripts/run-typescript.mjs",
   "scripts/run-typescript.d.mts",
   "scripts/run-turbo.mjs",
+  "src/filesystem/MsixPackageStorage.ts",
   "scripts/run-turbo.d.mts",
   "turbo.json",
   "tsconfig.json",
